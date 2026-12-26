@@ -30,6 +30,7 @@ def chunk_text(text, max_chars=200_000):
 def extract_terms_with_context(chunks, nlp_model, progress_callback=None):
     term_counter = Counter()
     term_contexts = {}
+    term_files = {}
     matcher = Matcher(nlp_model.vocab)
     patterns = [
         [{"POS": "ADJ", "OP": "*"}, {"POS": "NOUN", "OP": "+"}],                            # Adjective + Noun(s)
@@ -41,7 +42,9 @@ def extract_terms_with_context(chunks, nlp_model, progress_callback=None):
 
     matcher.add("CANDIDATE_TERMS", patterns)
     for i, chunk in enumerate(chunks):
-        doc = nlp_model(chunk)
+        # chunk is now a list of text, filename
+        # so we nlp on the first element
+        doc = nlp_model(chunk[0])
         matches = matcher(doc)
         for match_id, start, end in matches:
             span = doc[start:end]
@@ -51,15 +54,32 @@ def extract_terms_with_context(chunks, nlp_model, progress_callback=None):
                 # Store ALL contexts per term as a list
                 if term not in term_contexts:
                     term_contexts[term] = []
+                    term_files[term] = set()
                 context_sentence = span.sent.text.strip() if span.sent else ""
+
                 term_contexts[term].append(context_sentence)
+                term_files[term].add(chunk[1])
         if progress_callback:
             progress_callback(i+1, len(chunks))
-    return term_counter, term_contexts
+    return term_counter, term_contexts, term_files
 
-def extract_text_from_file(path):
+import os
+
+def list_files_recursive(path='.'):
+    files = []
+    for entry in os.listdir(path):
+        full_path = os.path.join(path, entry)
+        if os.path.isdir(full_path):
+            list_files_recursive(full_path)
+        else:
+            files.append(full_path)
+    return files
+def read_file_from_path(path):
     ext = os.path.splitext(path)[-1].lower()
     if ext == ".txt":
+        with open(path, 'r', encoding='utf-8') as f:
+            return f.read()
+    elif ext == ".md":
         with open(path, 'r', encoding='utf-8') as f:
             return f.read()
     elif ext == ".docx":
@@ -77,8 +97,51 @@ def extract_text_from_file(path):
             for tag in soup(["script", "style"]):
                 tag.decompose()
             return soup.get_text(separator="\n")
+    elif path == '/Users/felienne/Documents/Schrijfsels/felienne.nl/nieuwsbrieven 2026/.DS_Store':
+        pass
     else:
-        raise ValueError("Unsupported file format.")
+        raise ValueError(f"Unsupported file format for {path}.")
+
+def to_felienne_url(weeknumber, header):
+    import string
+    header = header.lower()
+
+    header = header.replace(" - ", "") #very weird but - surrounded by spaces are replaced by the empty string! -> https://www.felienne.nl/2026-22/#weet-ik-veelweek-1
+    header = header.replace(" ", "-")
+
+    remove = string.punctuation.replace("-", "")
+
+    # Filter out punctuation
+    header = ''.join([char for char in header if not char in remove])
+
+    return f"2026-{weeknumber}#{header}"
+
+def extract_text_from_file(path):
+    all_files = list_files_recursive(path)
+    texts = []
+    for f in all_files:
+        all_text_in_file = read_file_from_path(f)
+        weeknumber = f[-5:-3]
+
+        if not all_text_in_file is None: ## why can this be None?! Remeber to figure it out!
+
+            if not "## " in all_text_in_file:
+                texts.append([all_text_in_file,f"2026-{weeknumber}"])
+
+            else:
+                chapters = all_text_in_file.split("## ")
+                for chapter in chapters:
+                    x = chapter.split("\n")
+                    name = x[0]
+                    text = "\n".join(x[1:])
+                    url = to_felienne_url(f[-5:-3], name)
+                    try:
+                        texts.append([text, url])
+                    except Exception as E:
+                        print(E)
+
+    return texts
+
 
 # --- Tkinter GUI App ---
 
@@ -88,7 +151,7 @@ class TermExtractorApp:
         self.root.title("Term Extractor")
         self.root.geometry("900x650")  # increased height for nav buttons
 
-        self.nlp = spacy.load("en_core_web_sm")
+        self.nlp = spacy.load("nl_core_news_sm")
         self.nlp.max_length = 2_000_000
 
         self.term_data = []  # list of dicts: {term, freq, contexts[], selected}
@@ -125,7 +188,7 @@ class TermExtractorApp:
         self.term_count_label.pack()
 
         # Treeview for terms
-        columns = ("Selected", "Term", "Frequency", "Context")
+        columns = ("Selected", "Term", "Frequency", "Context", "Weeks")
         self.tree = ttk.Treeview(self.root, columns=columns, show="headings", selectmode="browse")
         for col in columns:
             self.tree.heading(col, text=col, command=lambda c=col: self.sort_by_column(c))
@@ -133,6 +196,7 @@ class TermExtractorApp:
         self.tree.column("Term", width=250)
         self.tree.column("Frequency", width=80, anchor="center")
         self.tree.column("Context", width=450)
+        self.tree.column("Weeks", width=250)
         self.tree.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
 
         self.tree.bind("<<TreeviewSelect>>", self.on_term_selected)
@@ -160,12 +224,7 @@ class TermExtractorApp:
         btn_export.pack(pady=5)
 
     def browse_file(self):
-        file_path = filedialog.askopenfilename(
-            filetypes=[("Supported files", "*.txt *.docx *.xliff *.html"),
-                       ("Text files", "*.txt"),
-                       ("Word files", "*.docx"),
-                       ("XLIFF files", "*.xliff"),
-                       ("HTML files", "*.html")])
+        file_path = (filedialog.askdirectory())
         if file_path:
             self.file_entry.delete(0, tk.END)
             self.file_entry.insert(0, file_path)
@@ -175,40 +234,29 @@ class TermExtractorApp:
         threading.Thread(target=self.extract_terms).start()
 
     def extract_terms(self):
-        file_path = self.file_entry.get()
-        if not file_path or not os.path.exists(file_path):
-            messagebox.showerror("Error", "Please select a valid input file.")
-            return
-        try:
-            min_freq = int(self.min_freq_entry.get())
-        except ValueError:
-            messagebox.showerror("Error", "Min frequency must be an integer.")
-            return
+        file_path = "/Users/felienne/Documents/Schrijfsels/felienne.nl/nieuwsbrieven 2026" #self.file_entry.get()
+        min_freq = 10
 
-        try:
-            text = extract_text_from_file(file_path)
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to load file:\n{e}")
-            return
-
-        chunks = chunk_text(text)
+        # instead of chopping up the whole file, chunk per org file
+        chunks = extract_text_from_file(file_path)
 
         self.term_data.clear()
         self.progress_var.set(0)
-        total_chunks = len(chunks)
+
 
         def progress_callback(completed, total):
             self.progress_var.set((completed/total)*100)
 
-        counts, contexts = extract_terms_with_context(chunks, self.nlp, progress_callback)
+        counts, contexts, filesnames = extract_terms_with_context(chunks, self.nlp, progress_callback)
 
         # Build term_data list with all terms above min_freq
         for term, freq in counts.items():
-            if freq >= min_freq:
+            if freq >= min_freq and len(filesnames.get(term, [])) > 3:
                 self.term_data.append({
                     "term": term,
                     "freq": freq,
                     "contexts": contexts.get(term, []),  # now a list of contexts
+                    "filesnames": filesnames.get(term, []),
                     "selected": True
                 })
 
@@ -232,15 +280,20 @@ class TermExtractorApp:
         for idx, item in enumerate(self.term_data):
             checked = "✔" if item["selected"] else ""
             freq = item["freq"]
+            filesnames = item["filesnames"]
             # Show first context preview only
             first_context = item["contexts"][0] if item["contexts"] else ""
             context_preview = first_context[:80] + ("..." if len(first_context) > 80 else "")
-            self.tree.insert("", "end", iid=idx, values=(checked, item["term"], freq, context_preview))
+            self.tree.insert("", "end", iid=idx, values=(checked, item["term"], freq, context_preview, filesnames))
 
     def sort_by_column(self, col):
         if col == "Frequency":
             self.term_data_sorted_asc = not self.term_data_sorted_asc
             self.term_data.sort(key=lambda x: x["freq"], reverse=not self.term_data_sorted_asc)
+            self.update_treeview()
+        if col == "Term":
+            self.term_data_sorted_asc = not self.term_data_sorted_asc
+            self.term_data.sort(key=lambda x: x["term"], reverse=not self.term_data_sorted_asc)
             self.update_treeview()
 
     def on_term_selected(self, event):
@@ -318,9 +371,13 @@ class TermExtractorApp:
 
     def export_selected(self):
         selected_terms = [t for t in self.term_data if t["selected"]]
+
         if not selected_terms:
             messagebox.showwarning("Export", "No terms selected for export.")
             return
+
+        # original export
+
         file_path = filedialog.asksaveasfilename(
             defaultextension=".csv",
             filetypes=[("CSV files", "*.csv")],
@@ -333,10 +390,10 @@ class TermExtractorApp:
         for item in selected_terms:
             rows.append({
                 "Source term": item["term"],
-                "Target term": "",
                 "Frequency": item["freq"],
-                "Context": item["contexts"][0] if item["contexts"] else "",
-                "Notes": "Auto-extracted"
+                #"Context": item["contexts"][0] if item["contexts"] else "",
+                "Files": item["filesnames"]
+
             })
 
         df = pd.DataFrame(rows)
@@ -345,6 +402,41 @@ class TermExtractorApp:
             messagebox.showinfo("Export", f"Exported {len(rows)} terms to:\n{file_path}")
         except Exception as e:
             messagebox.showerror("Error", f"Failed to save file:\n{e}")
+
+        # export terms per text
+
+        file_path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv")],
+            title="Save selected terms as CSV")
+        if not file_path:
+            return
+
+        # Prepare DataFrame
+        rows = []
+        terms_per_text = {}
+
+        for item in selected_terms:
+            term = item["term"]
+            for f in item["filesnames"]:
+                if not f in terms_per_text.keys():
+                    terms_per_text[f] = [term]
+                else:
+                    terms_per_text[f].append(term)
+
+        for item in terms_per_text.keys():
+            rows.append({
+                "File": item,
+                "Terms": terms_per_text[item]
+            })
+
+        df = pd.DataFrame(rows)
+        try:
+            df.to_csv(file_path, index=False)
+            messagebox.showinfo("Export", f"Exported {len(rows)} terms to:\n{file_path}")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to save file:\n{e}")
+
 
 if __name__ == "__main__":
     root = tk.Tk()
